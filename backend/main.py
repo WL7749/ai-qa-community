@@ -53,6 +53,7 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="login", auto_error=False)
 
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -79,6 +80,77 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     return user
+
+
+def get_optional_user(
+    token: str = Depends(oauth2_scheme_optional),
+    db: Session = Depends(get_db),
+):
+    if not token:
+        return None
+
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username = payload.get("sub")
+        if not username:
+            return None
+    except JWTError:
+        return None
+
+    return db.query(User).filter(User.username == username).first()
+
+
+def serialize_question(q: Question, current_user: User = None):
+    liked_by_me = False
+    favorited_by_me = False
+
+    if current_user:
+        liked_by_me = any(like.user_id == current_user.id for like in q.likes)
+        favorited_by_me = any(fav.user_id == current_user.id for fav in q.favorites)
+
+    return {
+        "id": q.id,
+        "title": q.title,
+        "content": q.content,
+        "created_at": q.created_at,
+        "user_id": q.user_id,
+        "username": q.user.username if q.user else "匿名用户",
+        "answer_count": len(q.answers),
+        "like_count": len(q.likes),
+        "comment_count": len(q.comments),
+        "favorite_count": len(q.favorites),
+        "liked_by_me": liked_by_me,
+        "favorited_by_me": favorited_by_me,
+        "comments": [
+            {
+                "id": c.id,
+                "content": c.content,
+                "created_at": c.created_at,
+                "username": c.user.username if c.user else "未知用户",
+            }
+            for c in q.comments
+        ],
+    }
+
+
+def serialize_answer(a: Answer, current_user: User = None):
+    liked_by_me = False
+    favorited_by_me = False
+
+    if current_user:
+        liked_by_me = any(vote.user_id == current_user.id for vote in a.votes)
+        favorited_by_me = any(fav.user_id == current_user.id for fav in a.favorites)
+
+    return {
+        "id": a.id,
+        "content": a.content,
+        "is_ai": a.is_ai,
+        "created_at": a.created_at,
+        "like_count": len(a.votes),
+        "favorite_count": len(a.favorites),
+        "liked_by_me": liked_by_me,
+        "favorited_by_me": favorited_by_me,
+    }
 
 
 @app.post("/register")
@@ -171,12 +243,24 @@ def create_question(
         "title": question.title,
         "content": question.content,
         "created_at": question.created_at,
-        "user_id": question.user_id
+        "user_id": question.user_id,
+        "username": current_user.username,
+        "answer_count": 0,
+        "like_count": 0,
+        "comment_count": 0,
+        "favorite_count": 0,
+        "liked_by_me": False,
+        "favorited_by_me": False,
+        "comments": [],
     }
 
 
 @app.get("/questions")
-def list_questions(db: Session = Depends(get_db), keyword: str = None):
+def list_questions(
+    db: Session = Depends(get_db),
+    keyword: str = None,
+    current_user: User = Depends(get_optional_user),
+):
     query = db.query(Question)
 
     if keyword:
@@ -189,71 +273,26 @@ def list_questions(db: Session = Depends(get_db), keyword: str = None):
 
     questions = query.order_by(Question.created_at.desc()).all()
 
-    return [
-        {
-            "id": q.id,
-            "title": q.title,
-            "content": q.content,
-            "created_at": q.created_at,
-            "user_id": q.user_id,
-            "username": q.user.username if q.user else "匿名用户",
-            "answer_count": len(q.answers),
-            "like_count": len(q.likes),
-            "comment_count": len(q.comments),
-            "favorite_count": len(q.favorites),
-            "comments": [
-                {
-                    "id": c.id,
-                    "content": c.content,
-                    "created_at": c.created_at,
-                    "username": c.user.username if c.user else "未知用户"
-                }
-                for c in q.comments
-            ]
-        }
-        for q in questions
-    ]
+    return [serialize_question(q, current_user) for q in questions]
 
 
 @app.get("/questions/{qid}")
-def get_question_detail(qid: int, db: Session = Depends(get_db)):
+def get_question_detail(
+    qid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_optional_user),
+):
     question = db.query(Question).filter(Question.id == qid).first()
     if not question:
         raise HTTPException(status_code=404, detail="问题不存在")
 
-    return {
-        "id": question.id,
-        "title": question.title,
-        "content": question.content,
-        "created_at": question.created_at,
-        "username": question.user.username if question.user else "匿名用户",
-        "answer_count": len(question.answers),
-        "like_count": len(question.likes),
-        "comment_count": len(question.comments),
-        "favorite_count": len(question.favorites),
-        "comments": [
-            {
-                "id": c.id,
-                "content": c.content,
-                "created_at": c.created_at,
-                "username": c.user.username if c.user else "未知用户"
-            }
-            for c in question.comments
-        ],
-        "answers": sorted(
-    [
-        {
-            "id": a.id,
-            "content": a.content,
-            "is_ai": a.is_ai,
-            "created_at": a.created_at,
-            "like_count": len(a.votes)   # ⭐ 核心
-        }
-        for a in question.answers
-    ],
-    key=lambda x: x["like_count"],   # ⭐ 按点赞排序
-    reverse=True                     # ⭐ 从高到低
-)}
+    data = serialize_question(question, current_user)
+    data["answers"] = sorted(
+        [serialize_answer(a, current_user) for a in question.answers],
+        key=lambda x: x["like_count"],
+        reverse=True,
+    )
+    return data
 
 
 @app.get("/knowledge")
@@ -321,7 +360,16 @@ def favorite_question(
     ).first()
 
     if existing:
-        raise HTTPException(status_code=400, detail="你已经收藏过这个问题了")
+        db.delete(existing)
+        db.commit()
+        favorite_count = db.query(QuestionFavorite).filter(
+            QuestionFavorite.question_id == qid
+        ).count()
+        return {
+            "msg": "已取消收藏",
+            "favorited": False,
+            "favorite_count": favorite_count,
+        }
 
     favorite = QuestionFavorite(
         user_id=current_user.id,
@@ -330,7 +378,14 @@ def favorite_question(
     db.add(favorite)
     db.commit()
 
-    return {"msg": "收藏成功"}
+    favorite_count = db.query(QuestionFavorite).filter(
+        QuestionFavorite.question_id == qid
+    ).count()
+    return {
+        "msg": "收藏成功",
+        "favorited": True,
+        "favorite_count": favorite_count,
+    }
 
 
 @app.post("/questions/{qid}/like")
@@ -349,7 +404,16 @@ def like_question(
     ).first()
 
     if existing:
-        raise HTTPException(status_code=400, detail="你已经点赞过这个问题了")
+        db.delete(existing)
+        db.commit()
+        like_count = db.query(QuestionLike).filter(
+            QuestionLike.question_id == qid
+        ).count()
+        return {
+            "msg": "已取消点赞",
+            "liked": False,
+            "like_count": like_count,
+        }
 
     like = QuestionLike(
         user_id=current_user.id,
@@ -358,7 +422,14 @@ def like_question(
     db.add(like)
     db.commit()
 
-    return {"msg": "点赞成功"}
+    like_count = db.query(QuestionLike).filter(
+        QuestionLike.question_id == qid
+    ).count()
+    return {
+        "msg": "点赞成功",
+        "liked": True,
+        "like_count": like_count,
+    }
 
 
 @app.post("/questions/{qid}/answers")
@@ -424,8 +495,11 @@ def stream_ai_answer(
     if not os.getenv("DEEPSEEK_API_KEY"):
         raise HTTPException(status_code=500, detail="未配置 DEEPSEEK_API_KEY")
 
+    question_content = question.content
+
     def event_generator():
         full_content = ""
+        stream_db = SessionLocal()
 
         try:
             stream = deepseek_client.chat.completions.create(
@@ -437,10 +511,11 @@ def stream_ai_answer(
                     },
                     {
                         "role": "user",
-                        "content": question.content
+                        "content": question_content
                     }
                 ],
                 stream=True,
+                timeout=120,
             )
 
             for chunk in stream:
@@ -452,25 +527,32 @@ def stream_ai_answer(
                     full_content += delta
                     yield f"data: {json.dumps({'type': 'token', 'content': delta}, ensure_ascii=False)}\n\n"
 
-            # 流式完成后，把完整回答存进数据库
             answer = Answer(
                 content=full_content,
                 question_id=qid,
                 user_id=None,
                 is_ai=True
             )
-            db.add(answer)
-            db.commit()
-            db.refresh(answer)
+            stream_db.add(answer)
+            stream_db.commit()
+            stream_db.refresh(answer)
 
             yield f"data: {json.dumps({'type': 'done', 'answer_id': answer.id, 'content': full_content}, ensure_ascii=False)}\n\n"
 
         except Exception as e:
+            stream_db.rollback()
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)}, ensure_ascii=False)}\n\n"
+        finally:
+            stream_db.close()
 
     return StreamingResponse(
         event_generator(),
-        media_type="text/event-stream"
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -490,13 +572,25 @@ def vote_answer(
     ).first()
 
     if existing:
-        raise HTTPException(status_code=400, detail="你已经点过赞了")
+        db.delete(existing)
+        db.commit()
+        like_count = db.query(Vote).filter(Vote.answer_id == aid).count()
+        return {
+            "msg": "已取消点赞",
+            "liked": False,
+            "like_count": like_count,
+        }
 
     vote = Vote(user_id=current_user.id, answer_id=aid)
     db.add(vote)
     db.commit()
 
-    return {"msg": "点赞成功"}
+    like_count = db.query(Vote).filter(Vote.answer_id == aid).count()
+    return {
+        "msg": "点赞成功",
+        "liked": True,
+        "like_count": like_count,
+    }
 
 
 @app.post("/answers/{aid}/favorite")
@@ -515,13 +609,25 @@ def favorite_answer(
     ).first()
 
     if existing:
-        raise HTTPException(status_code=400, detail="你已经收藏过这个回答了")
+        db.delete(existing)
+        db.commit()
+        favorite_count = db.query(Favorite).filter(Favorite.answer_id == aid).count()
+        return {
+            "msg": "已取消收藏",
+            "favorited": False,
+            "favorite_count": favorite_count,
+        }
 
     fav = Favorite(user_id=current_user.id, answer_id=aid)
     db.add(fav)
     db.commit()
 
-    return {"msg": "收藏成功"}
+    favorite_count = db.query(Favorite).filter(Favorite.answer_id == aid).count()
+    return {
+        "msg": "收藏成功",
+        "favorited": True,
+        "favorite_count": favorite_count,
+    }
 
 
 @app.post("/knowledge/upload")

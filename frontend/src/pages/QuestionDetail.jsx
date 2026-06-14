@@ -16,7 +16,9 @@ import {
   UserOutlined,
   MessageOutlined,
   LikeOutlined,
+  LikeFilled,
   StarOutlined,
+  StarFilled,
   SendOutlined,
 } from "@ant-design/icons";
 import { useParams } from "react-router-dom";
@@ -37,7 +39,9 @@ export default function QuestionDetail() {
 
   const fetchDetail = async () => {
     try {
-      const res = await api.get(`/questions/${id}`);
+      const res = await api.get(`/questions/${id}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
       setQuestion(res.data);
       setAnswers(res.data.answers || []);
       setComments(res.data.comments || []);
@@ -77,7 +81,15 @@ export default function QuestionDetail() {
         }
       );
 
-      setAnswers((prev) => [res.data, ...prev]);
+      setAnswers((prev) => [
+        {
+          ...res.data,
+          like_count: res.data.like_count ?? 0,
+          liked_by_me: false,
+          favorited_by_me: false,
+        },
+        ...prev,
+      ]);
       setAnswerContent("");
       message.success("回答提交成功");
     } catch (error) {
@@ -88,98 +100,138 @@ export default function QuestionDetail() {
   };
 
   const handleAiAnswer = async () => {
-  if (!token) {
-    message.warning("请先登录后再使用 AI 回答");
-    return;
-  }
-
-  try {
-    setAiSubmitting(true);
-
-    const response = await fetch(`http://localhost:8000/questions/${id}/answers/stream`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
-
-    if (!response.ok || !response.body) {
-      throw new Error("流式请求失败");
+    if (!token) {
+      message.warning("请先登录后再使用 AI 回答");
+      return;
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-
+    const tempId = `temp-ai-${Date.now()}`;
     let aiTempAnswer = {
-      id: `temp-ai-${Date.now()}`,
+      id: tempId,
       content: "",
       is_ai: true,
       created_at: new Date().toISOString(),
     };
 
-    // 先把一个空的 AI 回答卡片插进去
-    setAnswers((prev) => [aiTempAnswer, ...prev]);
+    const removeTempAnswer = () => {
+      setAnswers((prev) => prev.filter((a) => a.id !== tempId));
+    };
 
-    let buffer = "";
+    const processSseLine = (line) => {
+      if (!line.startsWith("data: ")) return;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
+      const jsonStr = line.slice(6).trim();
+      if (!jsonStr) return;
 
-      buffer += decoder.decode(value, { stream: true });
+      const data = JSON.parse(jsonStr);
 
-      const events = buffer.split("\n\n");
-      buffer = events.pop() || "";
-
-      for (const event of events) {
-        if (!event.startsWith("data: ")) continue;
-
-        const jsonStr = event.replace("data: ", "").trim();
-        if (!jsonStr) continue;
-
-        const data = JSON.parse(jsonStr);
-
-        if (data.type === "token") {
-          aiTempAnswer.content += data.content;
-
-          setAnswers((prev) => {
-            const next = [...prev];
-            const idx = next.findIndex((a) => a.id === aiTempAnswer.id);
-            if (idx !== -1) {
-              next[idx] = { ...aiTempAnswer };
-            }
-            return next;
-          });
-        }
-
-        if (data.type === "done") {
-          setAnswers((prev) => {
-            const next = [...prev];
-            const idx = next.findIndex((a) => a.id === aiTempAnswer.id);
-            if (idx !== -1) {
-              next[idx] = {
-                ...aiTempAnswer,
-                id: data.answer_id,
-                content: data.content,
-              };
-            }
-            return next;
-          });
-
-          message.success("AI 回答生成完成");
-        }
-
-        if (data.type === "error") {
-          throw new Error(data.message || "AI 回答失败");
-        }
+      if (data.type === "token") {
+        aiTempAnswer = { ...aiTempAnswer, content: aiTempAnswer.content + data.content };
+        setAnswers((prev) => {
+          const next = [...prev];
+          const idx = next.findIndex((a) => a.id === tempId);
+          if (idx !== -1) {
+            next[idx] = { ...aiTempAnswer };
+          }
+          return next;
+        });
       }
+
+      if (data.type === "done") {
+        setAnswers((prev) => {
+          const next = [...prev];
+          const idx = next.findIndex((a) => a.id === tempId);
+          if (idx !== -1) {
+            next[idx] = {
+              ...aiTempAnswer,
+              id: data.answer_id,
+              content: data.content,
+              like_count: 0,
+              liked_by_me: false,
+              favorited_by_me: false,
+            };
+          }
+          return next.sort((a, b) => (b.like_count ?? 0) - (a.like_count ?? 0));
+        });
+        message.success("AI 回答生成完成");
+      }
+
+      if (data.type === "error") {
+        throw new Error(data.message || "AI 回答失败");
+      }
+    };
+
+    const processSseBuffer = (rawBuffer, flush = false) => {
+      const normalized = rawBuffer.replace(/\r\n/g, "\n");
+      const lines = normalized.split("\n");
+      const remaining = flush ? "" : lines.pop() || "";
+
+      for (const line of lines) {
+        processSseLine(line);
+      }
+
+      return remaining;
+    };
+
+    try {
+      setAiSubmitting(true);
+      setAnswers((prev) => [aiTempAnswer, ...prev]);
+
+      const response = await fetch(
+        `${api.defaults.baseURL}/questions/${id}/answers/stream`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      if (!response.ok) {
+        let detail = "流式请求失败";
+        try {
+          const err = await response.json();
+          detail = err.detail || detail;
+        } catch {
+          // ignore parse errors
+        }
+        throw new Error(detail);
+      }
+
+      if (!response.body) {
+        throw new Error("浏览器不支持流式响应");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+
+        if (value) {
+          buffer += decoder.decode(value, { stream: !done });
+        }
+
+        buffer = processSseBuffer(buffer, done);
+
+        if (done) break;
+      }
+    } catch (error) {
+      removeTempAnswer();
+      message.error(error.message || "AI 回答生成失败");
+    } finally {
+      setAiSubmitting(false);
     }
-  } catch (error) {
-    message.error(error.message || "AI 回答生成失败");
-  } finally {
-    setAiSubmitting(false);
-  }
-};
+  };
+
+  const updateAnswerState = (answerId, updates) => {
+    setAnswers((prev) =>
+      [...prev]
+        .map((a) => (a.id === answerId ? { ...a, ...updates } : a))
+        .sort((a, b) => (b.like_count ?? 0) - (a.like_count ?? 0))
+    );
+  };
 
   const handleLike = async (answerId) => {
     if (!token) {
@@ -188,7 +240,7 @@ export default function QuestionDetail() {
     }
 
     try {
-      await api.post(
+      const res = await api.post(
         `/answers/${answerId}/vote`,
         {},
         {
@@ -197,7 +249,11 @@ export default function QuestionDetail() {
           },
         }
       );
-      message.success("点赞成功");
+      updateAnswerState(answerId, {
+        liked_by_me: res.data.liked,
+        like_count: res.data.like_count,
+      });
+      message.success(res.data.msg);
     } catch (error) {
       message.error("点赞失败");
     }
@@ -210,7 +266,7 @@ export default function QuestionDetail() {
     }
 
     try {
-      await api.post(
+      const res = await api.post(
         `/answers/${answerId}/favorite`,
         {},
         {
@@ -219,10 +275,39 @@ export default function QuestionDetail() {
           },
         }
       );
-      message.success("收藏成功");
+      updateAnswerState(answerId, {
+        favorited_by_me: res.data.favorited,
+        favorite_count: res.data.favorite_count,
+      });
+      message.success(res.data.msg);
     } catch (error) {
       message.error("收藏失败");
     }
+  };
+
+  const renderAnswerActions = (a) => {
+    const isTemp = String(a.id).startsWith("temp-ai-");
+
+    return (
+      <div style={{ marginTop: 12, display: "flex", gap: 12, justifyContent: "center" }}>
+        <Button
+          icon={a.liked_by_me ? <LikeFilled /> : <LikeOutlined />}
+          type={a.liked_by_me ? "primary" : "default"}
+          disabled={isTemp}
+          onClick={() => handleLike(a.id)}
+        >
+          {a.liked_by_me ? "已点赞" : "点赞"}（{a.like_count ?? 0}）
+        </Button>
+        <Button
+          icon={a.favorited_by_me ? <StarFilled /> : <StarOutlined />}
+          type={a.favorited_by_me ? "primary" : "default"}
+          disabled={isTemp}
+          onClick={() => handleFavorite(a.id)}
+        >
+          {a.favorited_by_me ? "已收藏" : "收藏"}
+        </Button>
+      </div>
+    );
   };
 
   if (!question) return null;
@@ -409,19 +494,7 @@ export default function QuestionDetail() {
                     {a.content || "AI 正在思考中..."}
                   </Paragraph>
 
-                  <Space>
-                    <div style={{ marginTop: 12, display: "flex", gap: 12 }}>
-                     <Button onClick={() => handleLike(a.id)}>
-                        👍 点赞（{a.like_count ?? 0}）
-                     </Button>
-                    <Button
-                      icon={<StarOutlined />}
-                      onClick={() => handleFavorite(a.id)}
-                    >
-                      收藏
-                    </Button>
-                    </div>
-                  </Space>
+                  {renderAnswerActions(a)}
                 </Card>
               </List.Item>
             )}
@@ -487,19 +560,7 @@ export default function QuestionDetail() {
                     {a.content}
                   </Paragraph>
 
-                  <Space>
-                    <div style={{ marginTop: 12, display: "flex", gap: 12 }}>
-                    <Button onClick={() => handleLike(a.id)}>
-                    👍 点赞（{a.like_count ?? 0}）
-                    </Button>
-                    <Button
-                      icon={<StarOutlined />}
-                      onClick={() => handleFavorite(a.id)}
-                    >
-                      收藏
-                    </Button>
-                    </div>
-                  </Space>
+                  {renderAnswerActions(a)}
                 </Card>
               </List.Item>
             )}

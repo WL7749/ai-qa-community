@@ -12,8 +12,10 @@ import {
 } from "antd";
 import {
   LikeOutlined,
+  LikeFilled,
   MessageOutlined,
   StarOutlined,
+  StarFilled,
   FireOutlined,
   HistoryOutlined,
   SearchOutlined,
@@ -46,6 +48,7 @@ export default function Home() {
     try {
       const res = await api.get("/questions", {
         params: keyword ? { keyword } : {},
+        headers: authHeaders,
       });
 
       const allQuestions = Array.isArray(res.data) ? res.data : [];
@@ -101,28 +104,36 @@ export default function Home() {
     }
   };
 
+  const updateQuestionState = (itemId, updates) => {
+    const updater = (list) =>
+      list.map((q) => (q.id === itemId ? { ...q, ...updates } : q));
+    setQuestions(updater);
+    setSubmittedQuestions(updater);
+  };
+
   const handleLike = async (itemId) => {
-  if (!token) {
-    message.warning("请先登录后再点赞");
-    navigate("/login");
-    return;
-  }
+    if (!token) {
+      message.warning("请先登录后再点赞");
+      navigate("/login");
+      return;
+    }
 
-  try {
-    await api.post(
-      `/questions/${itemId}/like`,
-      {},
-      { headers: authHeaders }
-    );
-    message.success("点赞成功");
-    fetchQuestions(currentKeyword);
-  } catch (error) {
-    const msg =
-      error?.response?.data?.detail || "点赞失败";
-
-    message.error(msg);
-  }
-};
+    try {
+      const res = await api.post(
+        `/questions/${itemId}/like`,
+        {},
+        { headers: authHeaders }
+      );
+      updateQuestionState(itemId, {
+        liked_by_me: res.data.liked,
+        like_count: res.data.like_count,
+      });
+      message.success(res.data.msg);
+    } catch (error) {
+      const msg = error?.response?.data?.detail || "点赞失败";
+      message.error(msg);
+    }
+  };
 
   const handleFavorite = async (itemId) => {
     if (!token) {
@@ -132,12 +143,16 @@ export default function Home() {
     }
 
     try {
-      await api.post(
+      const res = await api.post(
         `/questions/${itemId}/favorite`,
         {},
         { headers: authHeaders }
       );
-      message.success("收藏成功");
+      updateQuestionState(itemId, {
+        favorited_by_me: res.data.favorited,
+        favorite_count: res.data.favorite_count,
+      });
+      message.success(res.data.msg);
     } catch (error) {
       message.error("收藏失败");
     }
@@ -271,12 +286,13 @@ export default function Home() {
 
       <Space size="middle" wrap style={{ marginBottom: 18 }}>
         <Button
-          icon={<LikeOutlined />}
+          icon={q.liked_by_me ? <LikeFilled /> : <LikeOutlined />}
+          type={q.liked_by_me ? "primary" : "default"}
           size="middle"
           style={{ borderRadius: 10 }}
           onClick={() => handleLike(q.id)}
         >
-          点赞
+          {q.liked_by_me ? "已点赞" : "点赞"}（{q.like_count ?? 0}）
         </Button>
 
         <Button
@@ -285,16 +301,17 @@ export default function Home() {
           style={{ borderRadius: 10 }}
           onClick={() => navigate(`/question/${q.id}`)}
         >
-          详情
+          详情回答
         </Button>
 
         <Button
-          icon={<StarOutlined />}
+          icon={q.favorited_by_me ? <StarFilled /> : <StarOutlined />}
+          type={q.favorited_by_me ? "primary" : "default"}
           size="middle"
           style={{ borderRadius: 10 }}
           onClick={() => handleFavorite(q.id)}
         >
-          收藏
+          {q.favorited_by_me ? "已收藏" : "收藏"}（{q.favorite_count ?? 0}）
         </Button>
       </Space>
 
