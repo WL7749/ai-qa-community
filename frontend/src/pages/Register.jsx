@@ -36,7 +36,8 @@ export default function Register() {
       message.success("注册成功，请登录");
       navigate("/login");
     } catch (error) {
-      message.error("注册失败，用户名可能已存在");
+      const errMsg = error?.response?.data?.detail || error.message || "网络连接失败，请检查后端是否启动";
+      message.error(errMsg);
     } finally {
       setSubmitting(false);
     }

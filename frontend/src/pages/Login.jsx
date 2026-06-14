@@ -36,7 +36,8 @@ export default function Login() {
       message.success("登录成功");
       navigate("/");
     } catch (error) {
-      message.error("登录失败，请检查用户名或密码");
+      const errMsg = error?.response?.data?.detail || error.message || "网络连接失败，请检查后端是否启动";
+      message.error(errMsg);
     } finally {
       setSubmitting(false);
     }

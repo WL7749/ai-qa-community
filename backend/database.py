@@ -7,7 +7,7 @@ load_dotenv()
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg2://postgres:lwm7749@localhost:5432/ai_qa_db"
+    "postgresql+psycopg://postgres:lwm7749@localhost:5432/postgres"
 )
 
 engine = create_engine(DATABASE_URL, echo=True)
